@@ -1,0 +1,35 @@
+name: KOSPI 일봉 수집
+
+on:
+  schedule:
+    - cron: '7 9 * * 1-5'    # 18:07 KST (평일 장 마감 후)
+    - cron: '37 20 * * 1-5'  # 05:37 KST 다음 날 아침 (예비)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q finance-datareader pandas pyarrow requests
+      - run: python collect.py
+      - name: commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data
+          if git diff --cached --quiet; then echo "변경 없음"; exit 0; fi
+          git commit -m "data: $(cat data/meta.json | python -c 'import json,sys;print(json.load(sys.stdin)["last_date"])') [skip ci]"
+          git pull --rebase
+          git push

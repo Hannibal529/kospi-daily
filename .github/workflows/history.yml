@@ -1,0 +1,34 @@
+name: 백테스트용 장기 데이터
+
+on:
+  schedule:
+    - cron: '23 1 2 * *'   # 매월 2일 10:23 KST
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: history
+  cancel-in-progress: false
+
+jobs:
+  history:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q finance-datareader pandas pyarrow requests
+      - run: python collect_history.py
+      - name: history 브랜치에 덮어쓰기
+        run: |
+          cd out
+          git init -q -b history
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "history $(python -c 'import json;print(json.load(open("meta.json"))["last_date"])')"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" history

@@ -2,6 +2,7 @@
 
 - 유니버스: 해당 연도 첫 실행 때의 코스피 시가총액 상위 100(보통주, 리츠·스팩·인프라펀드 제외)으로 고정해
   data/universe.json 에 연도별로 저장한다. 해가 바뀌면 새로 뽑는다.
+- 지수: 코스피(KS11) 종가 → data/index.parquet
 - 가격: FinanceDataReader(기본 소스 NAVER, 수정주가)로 전년 1월 1일부터 받아
   data/prices.parquet 에 통째로 덮어쓴다(액면분할 등으로 과거 수정주가가 바뀌므로 매번 전체 갱신).
 """
@@ -24,6 +25,7 @@ DATA = os.path.join(ROOT, "data")
 UNI = os.path.join(DATA, "universe.json")
 PRICES = os.path.join(DATA, "prices.parquet")
 META = os.path.join(DATA, "meta.json")
+INDEX = os.path.join(DATA, "index.parquet")
 UA = {"User-Agent": "Mozilla/5.0"}
 ETF_PREFIX = (r"^(KODEX|TIGER|RISE|KBSTAR|ACE|SOL|HANARO|KOSEF|ARIRANG|PLUS|KIWOOM|TIMEFOLIO|"
               r"1Q|BNK|WOORI|UNICORN|마이티|에셋플러스|파워|히어로즈|TRUSTON|FOCUS|DAISHIN343|ITF|VITA|TREX|"
@@ -116,9 +118,16 @@ def main():
     px = px.sort_values(["Code", "Date"]).reset_index(drop=True)
     last = px.Date.max().strftime("%Y-%m-%d")
 
+    idx = fdr.DataReader("KS11", f"{Y - 1}-01-01").reset_index().rename(columns={"index": "Date"})
+    idx = idx[["Date", "Close"]].assign(Index="KS11")
+    idx["Date"] = pd.to_datetime(idx.Date).dt.tz_localize(None).astype("datetime64[ns]")
+    if NOW.time() < dt.time(16, 0):
+        idx = idx[idx.Date.dt.date < NOW.date()]
+
     px.to_parquet(PRICES, index=False)
+    idx.to_parquet(INDEX, index=False)
     json.dump(uni, open(UNI, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    json.dump({"last_date": last, "rows": len(px), "stocks": len(frames), "failed": failed},
+    json.dump({"last_date": last, "index_last": str(idx.Date.max().date()), "rows": len(px), "stocks": len(frames), "failed": failed},
               open(META, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print(f"완료: 기준일 {last}, {len(frames)}종목, {len(px)}행, 실패 {failed}")
 

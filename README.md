@@ -4,4 +4,4 @@
 
 - `collect.py` → `data/prices.parquet`, `data/universe.json`, `data/meta.json`
 - 수집: 평일 18:07 KST, 예비 다음 날 05:37 KST (`.github/workflows/collect.yml`)
-- `collect_history.py`: 백테스트용 코스피 상장 보통주 전체 2015년~ 일봉 → `history` 브랜치 (`.github/workflows/history.yml`, 매월 2일·수동)
+- `collect_history.py`: 백테스트용 코스피·코스닥 상장 보통주 전체 2015년~ 일봉과 지수 → `history` 브랜치 (`.github/workflows/history.yml`, 매월 2일·수동)

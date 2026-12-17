@@ -1,12 +1,12 @@
-name: 백테스트용 분기 재무(DART 일괄)
+name: 백테스트용 분기 재무(DART)
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'collect(기본) | probe'
+        description: 'api(기본, Open API) | probe | probe2 | bulk(일괄다운로드)'
         required: false
-        default: 'collect'
+        default: 'api'
 
 permissions:
   contents: write
@@ -25,12 +25,23 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -q pandas pyarrow requests
-      - name: 이전에 받은 조각 이어받기
+      - name: 이전에 받은 조각 이어받기·가격 이력
         run: |
-          mkdir -p out_fin/parts
-          if git fetch -q origin fin; then git archive origin/fin parts 2>/dev/null | tar -x -C out_fin || true; fi
-          ls out_fin/parts | wc -l
-      - run: python -u collect_fin.py ${{ github.event.inputs.mode != 'collect' && github.event.inputs.mode || '' }}
+          mkdir -p out_fin/parts out_fin/api hist
+          if git fetch -q origin fin:refs/remotes/origin/fin; then
+            git archive origin/fin parts 2>/dev/null | tar -x -C out_fin || true
+            git archive origin/fin api 2>/dev/null | tar -x -C out_fin || true
+          fi
+          git fetch -q --depth=1 origin history:refs/remotes/origin/history && git archive origin/history prices_KOSPI.parquet listing.json | tar -x -C hist
+          ls out_fin/api | wc -l
+      - name: Open API 수집
+        if: ${{ github.event.inputs.mode == '' || github.event.inputs.mode == 'api' }}
+        env:
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+        run: python -u collect_fin_api.py
+      - name: 일괄다운로드·점검
+        if: ${{ github.event.inputs.mode != '' && github.event.inputs.mode != 'api' }}
+        run: python -u collect_fin.py ${{ github.event.inputs.mode != 'bulk' && github.event.inputs.mode || '' }}
       - name: fin 브랜치에 덮어쓰기
         run: |
           cd out_fin

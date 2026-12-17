@@ -74,9 +74,12 @@ def probe2():
                 r = ss.get(url, params={"fl_nm": fl}, timeout=(20, 60), stream=True)
             else:
                 r = ss.post(url, data={"fl_nm": fl}, timeout=(20, 60), stream=True)
-            head = r.raw.read(400)
-            print(f"[{method} cookie={with_cookie} ref={ref}] {r.status_code} {r.headers.get('content-type')} "
-                  f"len={r.headers.get('content-length')} disp={r.headers.get('content-disposition')} head={head[:400]!r}", flush=True)
+            head = r.raw.read(1200)
+            body = head.decode("utf-8", errors="replace")
+            body = re.sub(r"\s+", " ", body[body.find("</head>"):] if "</head>" in body else body)
+            print(f"[{method} cookie={with_cookie} ref={ref}] {r.status_code} {r.headers.get('content-type')} body={body[:700]}", flush=True)
+            if method == "get" and with_cookie and ref:
+                print("FULL:", re.sub(r"\s+", " ", head.decode("utf-8", errors="replace")), flush=True)
         except Exception as e:  # noqa: BLE001
             print(f"[{method} cookie={with_cookie} ref={ref}] 오류 {e!r}", flush=True)
     print("list.html 안 download_ext002 예:", re.findall(r"download_ext002\([^)]*\)", open(os.path.join(OUT, "probe", "list.html"), encoding="utf-8").read())[:3], flush=True)

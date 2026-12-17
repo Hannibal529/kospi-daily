@@ -129,16 +129,24 @@ def fetch_one(f):
         return f["fl"], "이미 있음"
     t0 = time.time()
     err = None
+    ss = requests.Session()
+    ss.headers.update({k: v for k, v in UA.items() if k != "X-Requested-With"})
     for i in range(3):
         try:
-            z = requests.get(f"{BASE}/cmm/downloadFnlttZip.do", params={"fl_nm": f["fl"]}, headers=UA, timeout=(20, 240))
+            ss.get(f"{BASE}/disclosureinfo/fnltt/dwld/main.do", timeout=30)      # 세션 쿠키
+            z = ss.get(f"{BASE}/cmm/downloadFnlttZip.do?fl_nm={f['fl']}", timeout=(20, 600))
             zf = zipfile.ZipFile(io.BytesIO(z.content))
             break
+        except zipfile.BadZipFile as e:
+            err = f"{e!r} status={z.status_code} type={z.headers.get('content-type')} len={len(z.content)}"
+            os.makedirs(os.path.join(OUT, "probe"), exist_ok=True)
+            open(os.path.join(OUT, "probe", "bad_" + f["fl"] + ".txt"), "wb").write(z.content[:3000])
+            time.sleep(5 * (i + 1))
         except Exception as e:  # noqa: BLE001
-            err = e
+            err = repr(e)
             time.sleep(5 * (i + 1))
     else:
-        return f["fl"], f"실패 {err!r}"
+        return f["fl"], f"실패 {err}"
     size = len(z.content) / 1e6
     rows = []
     for name in zf.namelist():

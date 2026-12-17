@@ -30,7 +30,7 @@ jobs:
           mkdir -p out_fin/parts
           if git fetch -q origin fin; then git archive origin/fin parts 2>/dev/null | tar -x -C out_fin || true; fi
           ls out_fin/parts | wc -l
-      - run: python -u collect_fin.py ${{ github.event.inputs.mode == 'probe' && 'probe' || '' }}
+      - run: python -u collect_fin.py ${{ github.event.inputs.mode != 'collect' && github.event.inputs.mode || '' }}
       - name: fin 브랜치에 덮어쓰기
         run: |
           cd out_fin

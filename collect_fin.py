@@ -49,6 +49,39 @@ def probe():
     open(f"{d}/main.html", "w", encoding="utf-8").write(f"STATUS {r.status_code}\n" + r.text)
 
 
+def probe2():
+    """다운로드 요청 방식 점검: 첫 PL 파일로 여러 방식을 시도해 응답을 출력."""
+    files = file_list()
+    f = next(x for x in files if x["role"] == "PL")
+    fl = f["fl"]
+    variants = []
+    for method in ("get", "post"):
+        for with_cookie in (True, False):
+            for ref in (True, False):
+                variants.append((method, with_cookie, ref))
+    for method, with_cookie, ref in variants:
+        ss = requests.Session()
+        h = {"User-Agent": UA["User-Agent"], "Accept-Language": UA["Accept-Language"]}
+        if ref:
+            h["Referer"] = f"{BASE}/disclosureinfo/fnltt/dwld/main.do"
+        ss.headers.update(h)
+        if with_cookie:
+            ss.get(f"{BASE}/disclosureinfo/fnltt/dwld/main.do", timeout=30)
+            ss.post(f"{BASE}/disclosureinfo/fnltt/dwld/list.do", timeout=30)
+        url = f"{BASE}/cmm/downloadFnlttZip.do"
+        try:
+            if method == "get":
+                r = ss.get(url, params={"fl_nm": fl}, timeout=(20, 60), stream=True)
+            else:
+                r = ss.post(url, data={"fl_nm": fl}, timeout=(20, 60), stream=True)
+            head = r.raw.read(400)
+            print(f"[{method} cookie={with_cookie} ref={ref}] {r.status_code} {r.headers.get('content-type')} "
+                  f"len={r.headers.get('content-length')} disp={r.headers.get('content-disposition')} head={head[:400]!r}", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[{method} cookie={with_cookie} ref={ref}] 오류 {e!r}", flush=True)
+    print("list.html 안 download_ext002 예:", re.findall(r"download_ext002\([^)]*\)", open(os.path.join(OUT, "probe", "list.html"), encoding="utf-8").read())[:3], flush=True)
+
+
 def file_list():
     S.get(f"{BASE}/disclosureinfo/fnltt/dwld/main.do", timeout=30)
     r = None
@@ -194,5 +227,7 @@ if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     if len(sys.argv) > 1 and sys.argv[1] == "probe":
         probe()
+    elif len(sys.argv) > 1 and sys.argv[1] == "probe2":
+        probe2()
     else:
         main()

@@ -88,7 +88,7 @@ def num(s):
 
 def parse_txt(raw, fname):
     txt = raw.decode("cp949", errors="replace")
-    df = pd.read_csv(io.StringIO(txt), sep="\t", dtype=str, on_bad_lines="skip", engine="python", quoting=3)
+    df = pd.read_csv(io.StringIO(txt), sep="\t", dtype=str, on_bad_lines="skip", quoting=3)
     df.columns = [str(c).strip() for c in df.columns]
     need = {"종목코드", "항목코드", "항목명", "보고서종류", "결산기준일"}
     if not need <= set(df.columns):
@@ -122,42 +122,64 @@ def parse_txt(raw, fname):
     return out
 
 
+def fetch_one(f):
+    """zip 하나 받아 파싱 → parts/<파일명>.parquet. 실패하면 None."""
+    part = os.path.join(OUT, "parts", re.sub(r"[^A-Za-z0-9_.-]", "_", f["fl"]) + ".parquet")
+    if os.path.exists(part):
+        return f["fl"], "이미 있음"
+    t0 = time.time()
+    err = None
+    for i in range(3):
+        try:
+            z = requests.get(f"{BASE}/cmm/downloadFnlttZip.do", params={"fl_nm": f["fl"]}, headers=UA, timeout=(20, 240))
+            zf = zipfile.ZipFile(io.BytesIO(z.content))
+            break
+        except Exception as e:  # noqa: BLE001
+            err = e
+            time.sleep(5 * (i + 1))
+    else:
+        return f["fl"], f"실패 {err!r}"
+    size = len(z.content) / 1e6
+    rows = []
+    for name in zf.namelist():
+        if name.lower().endswith(".txt"):
+            rows += parse_txt(zf.read(name), name)
+    pd.DataFrame(rows).to_parquet(part, index=False)
+    return f["fl"], f"{size:.1f}MB {time.time() - t0:.0f}초 {len(rows)}행"
+
+
 def main():
+    t_start = time.time()
+    budget = float(os.environ.get("FIN_BUDGET_MIN", "70")) * 60
     files = file_list()
-    os.makedirs(OUT, exist_ok=True)
+    os.makedirs(os.path.join(OUT, "parts"), exist_ok=True)
     json.dump(files, open(os.path.join(OUT, "files.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=0)
-    picks = [f for f in files if kind_of(f) and re.search(r"(\d{4})", f["yr"] or f["fl"]) and int(re.search(r"(\d{4})", f["yr"] or f["fl"])[1]) >= START_YEAR]
-    print(f"받을 파일 {len(picks)}개: " + ", ".join(f["fl"] for f in picks[:6]) + " ...")
+    yr = lambda f: int(re.search(r"(\d{4})", f["yr"] or f["fl"])[1])
+    picks = [f for f in files if kind_of(f) and re.search(r"(\d{4})", f["yr"] or f["fl"]) and yr(f) >= START_YEAR]
+    picks.sort(key=yr)
+    print(f"받을 파일 {len(picks)}개: " + ", ".join(f["fl"] for f in picks[:6]) + " ...", flush=True)
     if not picks:
         sys.exit("손익·현금흐름 파일을 못 찾음 — probe/list.html 확인")
-    rows, log = [], []
-    for f in picks:
-        for i in range(3):
-            try:
-                z = S.get(f"{BASE}/cmm/downloadFnlttZip.do", params={"fl_nm": f["fl"]}, timeout=180)
-                zf = zipfile.ZipFile(io.BytesIO(z.content))
-                break
-            except Exception as e:  # noqa: BLE001
-                err = e
-                time.sleep(5 * (i + 1))
-        else:
-            log.append(f"실패 {f['fl']}: {err!r}")
-            continue
-        n0 = len(rows)
-        for name in zf.namelist():
-            if name.lower().endswith(".txt"):
-                rows += parse_txt(zf.read(name), name)
-        log.append(f"{f['fl']}: {len(zf.namelist())}개 txt, {len(rows) - n0}행")
-        print(log[-1])
-        time.sleep(1)
-    fin = pd.DataFrame(rows)
-    fin = fin[fin.report.notna() & fin.code.str.fullmatch(r"\d{6}")]
+    log = []
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    with ThreadPoolExecutor(int(os.environ.get("FIN_WORKERS", "6"))) as ex:
+        futs = {}
+        for f in picks:
+            futs[ex.submit(lambda f=f: fetch_one(f) if time.time() - t_start < budget else (f["fl"], "시간 초과로 건너뜀"))] = f
+        for fu in as_completed(futs):
+            fl, msg = fu.result()
+            log.append(f"{fl}: {msg}")
+            print(log[-1], flush=True)
+    parts = [os.path.join(OUT, "parts", p) for p in sorted(os.listdir(os.path.join(OUT, "parts")))]
+    fin = pd.concat([pd.read_parquet(p) for p in parts if os.path.getsize(p) > 0], ignore_index=True)
+    fin = fin[fin.report.notna() & fin.code.astype(str).str.fullmatch(r"\d{6}")]
     fin = fin.drop_duplicates(["code", "fs", "period_end", "report", "item"], keep="last")
     fin.to_parquet(os.path.join(OUT, "fin.parquet"), index=False)
-    json.dump({"files": len(picks), "rows": len(fin), "codes": int(fin.code.nunique()),
-               "periods": sorted(fin.period_end.unique().tolist())[-8:], "log": log},
+    done = sum(1 for p in parts)
+    json.dump({"files": len(picks), "done": done, "rows": len(fin), "codes": int(fin.code.nunique()),
+               "periods": sorted(fin.period_end.unique().tolist()), "log": log},
               open(os.path.join(OUT, "meta.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    print(f"완료: {len(fin)}행, {fin.code.nunique()}종목")
+    print(f"완료: 파일 {done}/{len(picks)}, {len(fin)}행, {fin.code.nunique()}종목", flush=True)
 
 
 if __name__ == "__main__":

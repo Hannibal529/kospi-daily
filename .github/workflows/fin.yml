@@ -25,7 +25,12 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -q pandas pyarrow requests
-      - run: python collect_fin.py ${{ github.event.inputs.mode == 'probe' && 'probe' || '' }}
+      - name: 이전에 받은 조각 이어받기
+        run: |
+          mkdir -p out_fin/parts
+          if git fetch -q origin fin; then git archive origin/fin parts 2>/dev/null | tar -x -C out_fin || true; fi
+          ls out_fin/parts | wc -l
+      - run: python -u collect_fin.py ${{ github.event.inputs.mode == 'probe' && 'probe' || '' }}
       - name: fin 브랜치에 덮어쓰기
         run: |
           cd out_fin

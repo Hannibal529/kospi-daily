@@ -1,0 +1,56 @@
+name: 분기 실적 신호 데이터
+
+# 신호일 = 분기 보고서 제출기한(3/31·5/15·8/14·11/14) 다음 첫 거래일. 그 언저리 날짜에만 돌고, 신호일이 아니면 바로 끝난다.
+on:
+  schedule:
+    - cron: '47 9 1-4 4 *'       # 18:47 KST
+    - cron: '47 9 16-20 5,8 *'
+    - cron: '47 9 15-19 11 *'
+    - cron: '17 21 1-4 4 *'      # 다음 날 06:17 KST (예비)
+    - cron: '17 21 16-20 5,8 *'
+    - cron: '17 21 15-19 11 *'
+  workflow_dispatch:
+    inputs:
+      signal_date:
+        description: '지난 신호일 채우기 (YYYY-MM-DD, 비우면 오늘 기준 자동)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: quarter
+  cancel-in-progress: false
+
+jobs:
+  quarter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q finance-datareader pandas pyarrow requests
+      - name: 기존 신호 데이터 이어받기
+        run: |
+          mkdir -p out_q/quarter
+          if git fetch -q origin quarter:refs/remotes/origin/quarter 2>/dev/null; then
+            git archive origin/quarter quarter | tar -x -C out_q || true
+          fi
+          ls out_q/quarter
+      - name: 신호 데이터 만들기
+        env:
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+        run: python -u quarter_data.py ${{ github.event.inputs.signal_date }}
+      - name: quarter 브랜치에 저장
+        run: |
+          cd out_q
+          [ -n "$(ls quarter/*.parquet 2>/dev/null)" ] || { echo "저장할 신호 없음"; exit 0; }
+          git init -q -b quarter
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "quarter $(python3 -c 'import json;print(json.load(open("quarter/latest.json"))["latest"])')"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" quarter

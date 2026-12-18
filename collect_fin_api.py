@@ -25,6 +25,7 @@ OUT = os.path.join(ROOT, "out_fin")
 PART = os.path.join(OUT, "api")
 HIST = os.path.join(ROOT, "hist")                       # 워크플로가 history 브랜치에서 풀어 둠
 MAX_CALLS = int(os.environ.get("MAX_CALLS", "6000"))
+T0, BUDGET = time.time(), float(os.environ.get("FIN_BUDGET_MIN", "70")) * 60   # 워크플로 90분 제한 전에 저장하고 끝내기
 YEARS = range(2015, 2027)
 REPORTS = {"11013": ("Q1", "03-31"), "11012": ("H1", "06-30"), "11014": ("Q3", "09-30"), "11011": ("FY", "12-31")}
 MULTI_ITEM = {"매출액": "rev", "영업이익": "op", "당기순이익": "ni", "당기순이익(손실)": "ni"}
@@ -43,6 +44,8 @@ def get(path, **params):
     global calls
     if calls >= MAX_CALLS:
         raise Quota(f"이번 실행 한도 {MAX_CALLS}회 도달")
+    if time.time() - T0 > BUDGET:
+        raise Quota(f"실행 시간 {BUDGET / 60:.0f}분 도달")
     for i in range(3):
         try:
             r = requests.get(f"{API}/{path}", params={"crtfc_key": KEY, **params}, timeout=60)

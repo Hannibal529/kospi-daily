@@ -40,26 +40,32 @@ class Quota(Exception):
     pass
 
 
+import threading
+LOCK = threading.Lock()
+
+
 def get(path, **params):
     global calls
-    if calls >= MAX_CALLS:
-        raise Quota(f"이번 실행 한도 {MAX_CALLS}회 도달")
-    if time.time() - T0 > BUDGET:
-        raise Quota(f"실행 시간 {BUDGET / 60:.0f}분 도달")
+    with LOCK:
+        if calls >= MAX_CALLS:
+            raise Quota(f"이번 실행 한도 {MAX_CALLS}회 도달")
+        if time.time() - T0 > BUDGET:
+            raise Quota(f"실행 시간 {BUDGET / 60:.0f}분 도달")
+        calls += 1
+    err = None
     for i in range(3):
         try:
-            r = requests.get(f"{API}/{path}", params={"crtfc_key": KEY, **params}, timeout=60)
-            calls += 1
+            r = requests.get(f"{API}/{path}", params={"crtfc_key": KEY, **params}, timeout=(20, 180))
             if path.endswith(".json"):
                 js = r.json()
                 st = js.get("status")
                 if st in ("020", "021"):
                     raise Quota(f"DART 사용한도 초과({st}) {js.get('message')}")
                 if st == "010":
-                    sys.exit("DART_API_KEY 가 등록되지 않았거나 잘못됨")
+                    raise SystemExit("DART_API_KEY 가 등록되지 않았거나 잘못됨")
                 return js
             return r.content
-        except Quota:
+        except (Quota, SystemExit):
             raise
         except Exception as e:  # noqa: BLE001
             err = e
@@ -103,77 +109,99 @@ def save(name, rows):
     pd.DataFrame(rows).to_parquet(os.path.join(PART, name), index=False)
 
 
-def multi(codes, cmap):
-    """손익 주요계정: 100개사씩, 연도·보고서별."""
-    cc = [cmap[c] for c in codes if c in cmap]
-    for y in YEARS:
-        for rc, (rep, md) in REPORTS.items():
-            name = f"multi_{y}_{rep}.parquet"
-            if os.path.exists(os.path.join(PART, name)):
-                continue
-            rows = []
-            for i in range(0, len(cc), 100):
-                js = get("fnlttMultiAcnt.json", corp_code=",".join(cc[i:i + 100]), bsns_year=y, reprt_code=rc)
-                for x in js.get("list") or []:
-                    item = MULTI_ITEM.get(x.get("account_nm", "").strip())
-                    if not item or not x.get("stock_code"):
-                        continue
-                    a, b = num(x.get("thstrm_amount")), num(x.get("thstrm_add_amount"))
-                    rows.append({"code": x["stock_code"].strip(), "period_end": f"{y}-{md}", "report": rep,
-                                 "fs": "연결" if x.get("fs_div") == "CFS" else "별도", "item": item,
-                                 "v3m": a if rep != "FY" else None, "vcum": b if (b is not None and rep in ("H1", "Q3")) else a,
-                                 "rcept_dt": str(x.get("rcept_no", ""))[:8]})
-                time.sleep(0.15)
-            save(name, rows)
-            print(f"{name}: {len(rows)}행 (누적 호출 {calls})", flush=True)
-
-
-def cashflow(codes, cmap):
-    """현금흐름: 사업보고서(연간)만, 종목·연도별(연결 우선, 없으면 별도)."""
-    for y in [y for y in YEARS if y <= 2025]:
-        name = f"cf_{y}_FY.parquet"
-        done = set()
-        prev = os.path.join(PART, name + ".partial")
-        rows = []
-        if os.path.exists(os.path.join(PART, name)):
+def multi_task(y, rc, bi, cc):
+    """손익 주요계정: 100개사 묶음 하나 → multi_<연도>_<보고서>_<묶음>.parquet"""
+    rep, md = REPORTS[rc]
+    name = f"multi_{y}_{rep}_{bi}.parquet"
+    if os.path.exists(os.path.join(PART, name)):
+        return name, "있음"
+    js = get("fnlttMultiAcnt.json", corp_code=",".join(cc), bsns_year=y, reprt_code=rc)
+    rows = []
+    for x in js.get("list") or []:
+        item = MULTI_ITEM.get(x.get("account_nm", "").strip())
+        if not item or not x.get("stock_code"):
             continue
-        if os.path.exists(prev + ".done"):
-            done = set(json.load(open(prev + ".done")))
-            if os.path.exists(prev) and os.path.getsize(prev) > 0:
-                rows = pd.read_parquet(prev).to_dict("records")
-        try:
-            for c in codes:
-                if c in done or c not in cmap:
+        a, b = num(x.get("thstrm_amount")), num(x.get("thstrm_add_amount"))
+        rows.append({"code": x["stock_code"].strip(), "period_end": f"{y}-{md}", "report": rep,
+                     "fs": "연결" if x.get("fs_div") == "CFS" else "별도", "item": item,
+                     "v3m": a if rep != "FY" else None, "vcum": b if (b is not None and rep in ("H1", "Q3")) else a,
+                     "rcept_dt": str(x.get("rcept_no", ""))[:8]})
+    save(name, rows)
+    return name, f"{len(rows)}행"
+
+
+def cf_task(y, codes, cmap):
+    """현금흐름(사업보고서) 한 해 치: 종목별(연결 우선, 없으면 별도). 시간·한도에 걸리면 받은 데까지 저장."""
+    name = f"cf_{y}_FY.parquet"
+    if os.path.exists(os.path.join(PART, name)):
+        return name, "있음"
+    prev = os.path.join(PART, name + ".partial")
+    rows, done = [], set()
+    if os.path.exists(prev + ".done"):
+        done = set(json.load(open(prev + ".done")))
+        if os.path.exists(prev) and os.path.getsize(prev) > 0:
+            rows = pd.read_parquet(prev).to_dict("records")
+    try:
+        for c in codes:
+            if c in done or c not in cmap:
+                continue
+            got = []
+            for fs in ("CFS", "OFS"):
+                js = get("fnlttSinglAcntAll.json", corp_code=cmap[c], bsns_year=y, reprt_code="11011", fs_div=fs)
+                for x in js.get("list") or []:
+                    if x.get("sj_div") != "CF":
+                        continue
+                    item = CF_ID.get(x.get("account_id", "").strip())
+                    if not item:
+                        nm = x.get("account_nm", "").strip()
+                        item = next((it for rx, it in CF_NM if rx.match(nm)), None)
+                    if item and not any(g["item"] == item for g in got):
+                        got.append({"code": c, "period_end": f"{y}-12-31", "report": "FY",
+                                    "fs": "연결" if fs == "CFS" else "별도", "item": item, "v3m": None,
+                                    "vcum": num(x.get("thstrm_amount")), "rcept_dt": str(x.get("rcept_no", ""))[:8]})
+                if got:
+                    break
+            rows += got
+            done.add(c)
+    except Quota:
+        pd.DataFrame(rows).to_parquet(prev, index=False)
+        json.dump(sorted(done), open(prev + ".done", "w"))
+        return name, f"중단 {len(done)}/{len(codes)}종목"
+    save(name, rows)
+    for f in (prev, prev + ".done"):
+        if os.path.exists(f):
+            os.remove(f)
+    return name, f"{len(rows)}행"
+
+
+def run_all(pl_codes, cf_codes, cmap):
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    cc = [cmap[c] for c in pl_codes if c in cmap]
+    batches = [cc[i:i + 100] for i in range(0, len(cc), 100)]
+    jobs = []
+    with ThreadPoolExecutor(int(os.environ.get("FIN_WORKERS", "10"))) as ex:
+        for y in YEARS:                                   # 손익(핵심)을 먼저 큐에 넣는다
+            for rc, (rep, _) in REPORTS.items():
+                if y == 2015 and rep != "FY":   # 2015 1~3분기는 제공 안 됨
                     continue
-                got = []
-                for fs in ("CFS", "OFS"):
-                    js = get("fnlttSinglAcntAll.json", corp_code=cmap[c], bsns_year=y, reprt_code="11011", fs_div=fs)
-                    for x in js.get("list") or []:
-                        if x.get("sj_div") != "CF":
-                            continue
-                        item = CF_ID.get(x.get("account_id", "").strip())
-                        if not item:
-                            nm = x.get("account_nm", "").strip()
-                            item = next((it for rx, it in CF_NM if rx.match(nm)), None)
-                        if item and not any(g["item"] == item for g in got):
-                            got.append({"code": c, "period_end": f"{y}-12-31", "report": "FY",
-                                        "fs": "연결" if fs == "CFS" else "별도", "item": item, "v3m": None,
-                                        "vcum": num(x.get("thstrm_amount")), "rcept_dt": str(x.get("rcept_no", ""))[:8]})
-                    if got:
-                        break
-                    time.sleep(0.1)
-                rows += got
-                done.add(c)
-                time.sleep(0.1)
-        except Quota:
-            pd.DataFrame(rows).to_parquet(prev, index=False)
-            json.dump(sorted(done), open(prev + ".done", "w"))
-            raise
-        save(name, rows)
-        for f in (prev, prev + ".done"):
-            if os.path.exists(f):
-                os.remove(f)
-        print(f"{name}: {len(rows)}행 (누적 호출 {calls})", flush=True)
+                for bi, b in enumerate(batches):
+                    jobs.append(ex.submit(lambda y=y, rc=rc, bi=bi, b=b: _safe(multi_task, y, rc, bi, b)))
+        for y in YEARS:                                   # 현금흐름은 연도별 1작업(작업 안에서 종목 순서대로)
+            if y <= 2025:
+                jobs.append(ex.submit(cf_task, y, cf_codes, cmap))
+        incomplete = 0
+        for fu in as_completed(jobs):
+            name, msg = fu.result()
+            incomplete += ("중단" in msg) or ("건너뜀" in msg)
+            print(f"{name}: {msg} (누적 호출 {calls}, {(time.time() - T0) / 60:.0f}분)", flush=True)
+    return incomplete
+
+
+def _safe(fn, *a):
+    try:
+        return fn(*a)
+    except Quota as e:
+        return f"{fn.__name__}{a[:3]}", f"건너뜀({e})"
 
 
 def combine():
@@ -197,14 +225,15 @@ def main():
     try:
         cmap = corp_map()
         all_codes, cf_codes = targets()
-        print(f"corp_code {len(cmap)}개, 손익 대상 {len(all_codes)}, 현금흐름 대상 {len(cf_codes)}", flush=True)
-        multi(all_codes, cmap)
-        cashflow(cf_codes, cmap)
+        print(f"corp_code {len(cmap)}개, 대상 {len(cf_codes)}종목", flush=True)
+        if run_all(cf_codes, cf_codes, cmap):      # 손익도 백테스트 대상(과거 시총 상위 200, 비금융)만
+            status = "일부만 받음(다음 실행에 이어받음)"
     except Quota as e:
         status = f"중단(다음 실행에 이어받음): {e}"
         print(status, flush=True)
     fin, parts = combine()
-    json.dump({"status": status, "calls": calls, "parts": len(parts), "rows": len(fin), "codes": int(fin.code.nunique())},
+    n_multi = sum(1 for p in parts if "multi_" in p)
+    json.dump({"status": status, "calls": calls, "multi_parts": n_multi, "parts": len(parts), "rows": len(fin), "codes": int(fin.code.nunique())},
               open(os.path.join(OUT, "meta.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print(f"{status} — 호출 {calls}, 조각 {len(parts)}, {len(fin)}행", flush=True)
 

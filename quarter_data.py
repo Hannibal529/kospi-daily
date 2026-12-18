@@ -108,18 +108,20 @@ def op_table(codes, periods):
     cmap = corp_map()
     cc = [cmap[c] for c in codes if c in cmap]
     out = {}
-    for (y, rep) in periods:
-        for i in range(0, len(cc), 100):
-            js = dart_get("fnlttMultiAcnt.json", corp_code=",".join(cc[i:i + 100]), bsns_year=y, reprt_code=RC[rep])
-            for x in js.get("list") or []:
-                if x.get("account_nm", "").strip() != "영업이익" or not x.get("stock_code"):
-                    continue
-                k = (x["stock_code"].strip(), y, rep)
-                a, b = num(x.get("thstrm_amount")), num(x.get("thstrm_add_amount"))
-                v = (a if rep != "FY" else None, b if (b is not None and rep in ("H1", "Q3")) else a)
-                if x.get("fs_div") == "CFS" or k not in out:
-                    out[k] = v
-            time.sleep(0.2)
+    from concurrent.futures import ThreadPoolExecutor
+    jobs = [(y, rep, cc[i:i + 100]) for (y, rep) in periods for i in range(0, len(cc), 100)]
+    fetch = lambda j: (j[0], j[1], dart_get("fnlttMultiAcnt.json", corp_code=",".join(j[2]), bsns_year=j[0], reprt_code=RC[j[1]]))
+    with ThreadPoolExecutor(8) as ex:
+        results = list(ex.map(fetch, jobs))
+    for y, rep, js in results:
+        for x in js.get("list") or []:
+            if x.get("account_nm", "").strip() != "영업이익" or not x.get("stock_code"):
+                continue
+            k = (x["stock_code"].strip(), y, rep)
+            a, b = num(x.get("thstrm_amount")), num(x.get("thstrm_add_amount"))
+            v = (a if rep != "FY" else None, b if (b is not None and rep in ("H1", "Q3")) else a)
+            if x.get("fs_div") == "CFS" or k not in out:
+                out[k] = v
     return out
 
 
@@ -147,27 +149,29 @@ def build(td, qe, ql, ix):
     lst = kospi_listing()
     t = op_table(list(lst.code), periods)
     qe_prev = (qe_ts - pd.DateOffset(years=1)).date()
-    rows = []
     start = (qe_ts - pd.Timedelta(days=45)).date()
-    for s in lst.itertuples():
+
+    def one(s):
         try:
             d = fdr.DataReader(s.code, str(start), str(td))
         except Exception:  # noqa: BLE001
-            continue
+            return None
         if d is None or d.empty:
-            continue
+            return None
         d.index = pd.to_datetime(d.index).tz_localize(None)
         if pd.Timestamp(td) not in d.index:
-            continue
+            return None
         before_qe = d[d.index <= qe_ts]
         if before_qe.empty:
-            continue
-        tv20 = float((d.Close * d.Volume).loc[:pd.Timestamp(td)].tail(20).mean())
+            return None
         c_td = float(d.Close.loc[pd.Timestamp(td)])
-        rows.append({"code": s.code, "name": s.name, "close_qe": float(before_qe.Close.iloc[-1]), "close_td": c_td,
-                     "marcap": c_td * s.shares, "tv20": tv20,
-                     "op_q": quarter_op(t, s.code, qe), "op_q4": quarter_op(t, s.code, qe_prev)})
-        time.sleep(0.05)
+        return {"code": s.code, "name": s.name, "close_qe": float(before_qe.Close.iloc[-1]), "close_td": c_td,
+                "marcap": c_td * s.shares, "tv20": float((d.Close * d.Volume).loc[:pd.Timestamp(td)].tail(20).mean()),
+                "op_q": quarter_op(t, s.code, qe), "op_q4": quarter_op(t, s.code, qe_prev)}
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(6) as ex:
+        rows = [r for r in ex.map(one, list(lst.itertuples())) if r]
     df = pd.DataFrame(rows)
     ix_qe = float(ix[ix.index <= qe_ts].iloc[-1])
     ix_td = float(ix.loc[pd.Timestamp(td)])
